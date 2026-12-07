@@ -1,0 +1,116 @@
+<?php
+class AdminModel {
+    public function __construct(private PDO $pdo) {}
+
+    public function resumo(): array {
+        $r = $this->pdo->query("SELECT COUNT(*) AS vendas, COALESCE(SUM(valor_total),0) AS receita
+                                FROM venda WHERE status = 'finalizada' AND status_pagamento = 'pago'")->fetch();
+        $r['itens'] = (int)$this->pdo->query("SELECT COALESCE(SUM(vi.quantidade),0) FROM venda_item vi
+                                              JOIN venda v ON v.id = vi.venda_id
+                                              WHERE v.status = 'finalizada' AND v.status_pagamento = 'pago'")->fetchColumn();
+        return $r;
+    }
+
+    public function balancoFinanceiro(): array {
+        $receitaPaga = (float)$this->pdo->query("SELECT COALESCE(SUM(valor_total),0) FROM venda WHERE status_pagamento = 'pago' AND status_pedido <> 'cancelado'")->fetchColumn();
+        $receitaPendente = (float)$this->pdo->query("SELECT COALESCE(SUM(valor_total),0) FROM venda WHERE status_pagamento = 'pendente' AND status_pedido <> 'cancelado'")->fetchColumn();
+        $receitaReembolsada = (float)$this->pdo->query("SELECT COALESCE(SUM(valor_total),0) FROM venda WHERE status_pagamento = 'reembolsado' OR status_pedido = 'cancelado'")->fetchColumn();
+        $receitaMesAtual = (float)$this->pdo->query("SELECT COALESCE(SUM(valor_total),0) FROM venda WHERE status_pagamento = 'pago' AND status_pedido <> 'cancelado' AND DATE_FORMAT(data, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')")->fetchColumn();
+        $vendasPagas = (int)$this->pdo->query("SELECT COUNT(*) FROM venda WHERE status_pagamento = 'pago' AND status_pedido <> 'cancelado'")->fetchColumn();
+        $ticketMedio = $vendasPagas > 0 ? ($receitaPaga / $vendasPagas) : 0.0;
+        $valorEstoque = (float)$this->pdo->query("SELECT COALESCE(SUM(e.quantidade * va.preco),0)
+                                                  FROM estoque e
+                                                  JOIN variacao va ON va.id = e.variacao_id
+                                                  JOIN produto p ON p.id = va.produto_id
+                                                  WHERE p.ativo = 1 AND p.tipo = 'vinil'")->fetchColumn();
+        return [
+            'receita_paga' => $receitaPaga,
+            'receita_pendente' => $receitaPendente,
+            'receita_reembolsada' => $receitaReembolsada,
+            'receita_mes_atual' => $receitaMesAtual,
+            'ticket_medio' => $ticketMedio,
+            'valor_estoque' => $valorEstoque,
+            'vendas_pagas' => $vendasPagas,
+        ];
+    }
+
+    public function ultimasVendas(int $n = 12): array {
+        return $this->pdo->query("SELECT v.id, v.data, v.valor_total, v.forma_pagamento, v.parcelas,
+                                         v.status_pedido, v.status_pagamento, v.cpf_comprador, u.nome AS cliente
+                                  FROM venda v JOIN usuario u ON u.id = v.usuario_id
+                                  ORDER BY v.id DESC LIMIT " . (int)$n)->fetchAll();
+    }
+
+    public function atualizarStatusPedido(int $id, string $statusPedido, string $statusPagamento): void {
+        $this->pdo->prepare('UPDATE venda SET status_pedido = ?, status_pagamento = ? WHERE id = ?')
+            ->execute([$statusPedido, $statusPagamento, $id]);
+    }
+
+    public function estoqueBaixo(): array {
+        return $this->pdo->query("SELECT p.nome, va.descricao AS variacao, e.quantidade, e.minimo
+                                  FROM estoque e JOIN variacao va ON va.id = e.variacao_id
+                                  JOIN produto p ON p.id = va.produto_id
+                                  WHERE p.ativo = 1 AND p.tipo = 'vinil' AND e.quantidade <= e.minimo
+                                  ORDER BY e.quantidade, p.nome LIMIT 10")->fetchAll();
+    }
+
+    public function movimentacoes(int $n = 10): array {
+        return $this->pdo->query("SELECT m.data, m.tipo, m.quantidade, m.origem, m.origem_id, p.nome, va.descricao AS variacao
+                                  FROM movimento_estoque m JOIN variacao va ON va.id = m.variacao_id
+                                  JOIN produto p ON p.id = va.produto_id
+                                  ORDER BY m.id DESC LIMIT " . (int)$n)->fetchAll();
+    }
+
+    public function maisVendidos(int $n = 5): array {
+        return $this->pdo->query("SELECT p.nome, SUM(vi.quantidade) AS qtd, SUM(vi.quantidade * vi.preco_unitario) AS total
+                                  FROM venda_item vi JOIN venda v ON v.id = vi.venda_id AND v.status_pedido <> 'cancelado'
+                                  JOIN variacao va ON va.id = vi.variacao_id
+                                  JOIN produto p ON p.id = va.produto_id
+                                  GROUP BY p.id ORDER BY qtd DESC LIMIT " . (int)$n)->fetchAll();
+    }
+
+    public function receitaMensal(): array {
+        $linhas = $this->pdo->query("SELECT DATE_FORMAT(data, '%Y-%m') AS mes, SUM(valor_total) AS total
+                                     FROM venda WHERE status = 'finalizada' AND status_pagamento = 'pago'
+                                     AND data >= DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 5 MONTH)
+                                     GROUP BY mes")->fetchAll();
+        $por = array_column($linhas, 'total', 'mes');
+        $nomes = ['01'=>'Jan','02'=>'Fev','03'=>'Mar','04'=>'Abr','05'=>'Mai','06'=>'Jun','07'=>'Jul','08'=>'Ago','09'=>'Set','10'=>'Out','11'=>'Nov','12'=>'Dez'];
+        $r = ['labels' => [], 'valores' => []];
+        for ($i = 5; $i >= 0; $i--) {
+            $t = strtotime("first day of -$i month");
+            $r['labels'][] = $nomes[date('m', $t)] . '/' . date('y', $t);
+            $r['valores'][] = round((float)($por[date('Y-m', $t)] ?? 0), 2);
+        }
+        return $r;
+    }
+
+    public function estoquePorCategoria(): array {
+        $linhas = $this->pdo->query("SELECT c.nome, COALESCE(SUM(e.quantidade), 0) AS qtd
+                                     FROM categoria c
+                                     JOIN produto p ON p.categoria_id = c.id AND p.ativo = 1 AND p.tipo = 'vinil'
+                                     LEFT JOIN variacao va ON va.produto_id = p.id
+                                     LEFT JOIN estoque e ON e.variacao_id = va.id
+                                     GROUP BY c.id ORDER BY qtd DESC")->fetchAll();
+        return ['labels' => array_column($linhas, 'nome'), 'valores' => array_map('intval', array_column($linhas, 'qtd'))];
+    }
+
+    public function pagamentosPorTipo(): array {
+        $linhas = $this->pdo->query("SELECT COALESCE(forma_pagamento, 'outro') AS fp, COUNT(*) AS n
+                                     FROM venda WHERE status_pedido <> 'cancelado' GROUP BY fp")->fetchAll();
+        $por = array_column($linhas, 'n', 'fp');
+        return [
+            'labels' => ['Pix', 'Cartão', 'Boleto'],
+            'valores' => [(int)($por['pix'] ?? 0), (int)($por['cartao'] ?? 0), (int)($por['boleto'] ?? 0)]
+        ];
+    }
+
+    public function totais(): array {
+        return [
+            'produtos' => (int)$this->pdo->query("SELECT COUNT(*) FROM produto WHERE ativo = 1 AND tipo = 'vinil'")->fetchColumn(),
+            'unidades' => (int)$this->pdo->query("SELECT COALESCE(SUM(e.quantidade),0) FROM estoque e
+                                                  JOIN variacao va ON va.id = e.variacao_id
+                                                  JOIN produto p ON p.id = va.produto_id WHERE p.ativo = 1 AND p.tipo = 'vinil'")->fetchColumn(),
+        ];
+    }
+}
